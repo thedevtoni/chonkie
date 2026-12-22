@@ -1,8 +1,11 @@
+import time
+
+import numpy as np
 import pytest
 from sentence_transformers import SentenceTransformer
 from tokenizers import Tokenizer
 
-from chonkie.chunker.semantic import SemanticChunk, SemanticChunker
+from chonkie.chunker.semantic import SemanticChunk, SemanticChunker, SemanticSentence
 
 
 @pytest.fixture
@@ -180,6 +183,55 @@ def test_semantic_chunker_spacy_mode(tokenizer, embedding_model, sample_text):
 
     assert len(chunks) > 0
     assert chunker.sentence_mode == "spacy"
+
+
+def test_semantic_chunker_group_sentences_scaling(tokenizer, embedding_model):
+    """Grouping cost per sentence must not grow with the group size.
+
+    _group_sentences used to recompute the group's mean embedding over every
+    member each time a sentence was accepted, making grouping quadratic in the
+    number of sentences (about 4x per doubling). With the incremental update,
+    the per-sentence cost is constant and doubling the input costs about 2x.
+    """
+    chunker = SemanticChunker(
+        tokenizer=tokenizer,
+        embedding_model=embedding_model,
+        max_chunk_size=512,
+        similarity_threshold=0.5,
+    )
+
+    def make_sentences(n, dim=64):
+        rng = np.random.default_rng(0)
+        return [
+            SemanticSentence(
+                text=f"Sentence {i}.",
+                start_index=i * 10,
+                end_index=i * 10 + 10,
+                token_count=3,
+                embedding=rng.standard_normal(dim).astype(np.float32),
+            )
+            for i in range(n)
+        ]
+
+    # Always accept: every sentence joins one group, the worst case for the
+    # old recomputation.
+    chunker._get_semantic_similarity = lambda e1, e2: 1.0
+
+    timings = {}
+    for n in (2000, 4000):
+        sentences = make_sentences(n)
+        start = time.perf_counter()
+        groups = chunker._group_sentences(sentences)
+        timings[n] = time.perf_counter() - start
+        assert len(groups) == 1
+        assert len(groups[0]) == n
+
+    ratio = timings[4000] / timings[2000]
+    # Linear scaling costs about 2x per doubling; quadratic costs about 4x.
+    assert ratio < 4.0, (
+        f"_group_sentences scaling looks quadratic: {timings[2000]:.3f}s at "
+        f"N=2000, {timings[4000]:.3f}s at N=4000 (ratio {ratio:.2f})"
+    )
 
 
 if __name__ == "__main__":
