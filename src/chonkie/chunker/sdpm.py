@@ -1,5 +1,7 @@
 from typing import Any, List, Union
 
+import numpy as np
+
 from .semantic import SemanticChunk, SemanticChunker, Sentence
 
 
@@ -50,6 +52,9 @@ class SDPMChunker(SemanticChunker):
 
         merged_groups = []
         embeddings = [self._compute_group_embedding(group) for group in groups]
+        # Running weighted sums per group, so a merged group's embedding is
+        # combined from its constituents instead of rescanning every sentence.
+        sums = [self._compute_group_sums(group) for group in groups]
 
         while groups:
             if len(groups) == 1:
@@ -68,18 +73,35 @@ class SDPMChunker(SemanticChunker):
                 # Merge groups from 0 to skip_index (inclusive)
                 merged = self._merge_groups(groups[: skip_index + 1])
 
+                # Combine the merged groups' running sums in O(groups * dim)
+                merged_sum_embedding = np.zeros_like(sums[0][0])
+                merged_total_tokens = 0.0
+                for sum_embedding, total_tokens in sums[: skip_index + 1]:
+                    merged_sum_embedding += sum_embedding
+                    merged_total_tokens += total_tokens
+
                 # Remove the merged groups
                 for _ in range(skip_index + 1):
                     groups.pop(0)
                     embeddings.pop(0)
+                    sums.pop(0)
 
                 # Add merged group back at the start
                 groups.insert(0, merged)
-                embeddings.insert(0, self._compute_group_embedding(merged))
+                sums.insert(0, (merged_sum_embedding, merged_total_tokens))
+                embeddings.insert(
+                    0,
+                    np.divide(
+                        merged_sum_embedding,
+                        merged_total_tokens,
+                        dtype=np.float32,
+                    ),
+                )
             else:
                 # No merge possible, move first group to results
                 merged_groups.append(groups.pop(0))
                 embeddings.pop(0)
+                sums.pop(0)
 
         return merged_groups
 

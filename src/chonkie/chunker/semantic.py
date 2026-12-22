@@ -2,7 +2,7 @@ import importlib.util
 import re
 import warnings
 from dataclasses import dataclass
-from typing import Any, List, Optional, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -250,6 +250,32 @@ class SemanticChunker(BaseChunker):
             dtype=np.float32,
         )
 
+    def _compute_group_sums(
+        self, sentences: List[Sentence]
+    ) -> Tuple[np.ndarray, float]:
+        """Compute the weighted-sum form of a group embedding.
+
+        Returns the running (token-weighted) embedding sum and the total token
+        count, so the group's mean embedding can be maintained incrementally as
+        sentences are added: mean = sum_embedding / total_tokens.
+        """
+        sum_embedding = np.zeros_like(sentences[0].embedding, dtype=np.float64)
+        total_tokens = 0
+        for sent in sentences:
+            sum_embedding += sent.embedding * sent.token_count
+            total_tokens += sent.token_count
+        return sum_embedding, float(total_tokens)
+
+    def _update_group_sums(
+        self,
+        sum_embedding: np.ndarray,
+        total_tokens: float,
+        sentence: Sentence,
+    ) -> Tuple[np.ndarray, float]:
+        """Add one sentence to the running group sums in O(embedding dim)."""
+        sum_embedding += sentence.embedding * sentence.token_count
+        return sum_embedding, total_tokens + sentence.token_count
+
     def _group_sentences(self, sentences: List[Sentence]) -> List[List[Sentence]]:
         """Group sentences based on semantic similarity, ignoring token count limits.
 
@@ -279,6 +305,10 @@ class SemanticChunker(BaseChunker):
 
         groups = []
         current_group = sentences[: self.initial_sentences]
+        # Maintain the group's mean embedding incrementally from running
+        # weighted sums, so adding a sentence costs O(embedding dim) instead
+        # of recomputing the mean over the whole group.
+        sum_embedding, total_tokens = self._compute_group_sums(current_group)
         current_embedding = self._compute_group_embedding(current_group)
 
         for sentence in sentences[self.initial_sentences :]:
@@ -290,13 +320,19 @@ class SemanticChunker(BaseChunker):
             if similarity >= similarity_threshold:
                 # Add to current group
                 current_group.append(sentence)
-                # Update mean embedding
-                current_embedding = self._compute_group_embedding(current_group)
+                # Update mean embedding incrementally from the running sums
+                sum_embedding, total_tokens = self._update_group_sums(
+                    sum_embedding, total_tokens, sentence
+                )
+                current_embedding = np.divide(
+                    sum_embedding, total_tokens, dtype=np.float32
+                )
             else:
                 # Start new group
                 if current_group:
                     groups.append(current_group)
                 current_group = [sentence]
+                sum_embedding, total_tokens = self._compute_group_sums(current_group)
                 current_embedding = sentence.embedding
 
         # Add final group
